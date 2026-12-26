@@ -153,7 +153,7 @@ const catalog: { definition: Tool; run: Handler }[] = [
     definition: {
       name: "create_file",
       description:
-        "Crea un archivo de texto nuevo en un repositorio de GitHub y lo guarda en un commit. Usar cuando el usuario pide agregar un archivo. No modifica archivos existentes: si la ruta ya está ocupada, devuelve FILE_ALREADY_EXISTS. Si no se conoce el repositorio exacto, llamar antes a list_repositories.",
+        "Crea un archivo de texto nuevo en un repositorio de GitHub y lo guarda en un commit. Usar cuando el usuario pide agregar un archivo. Si el usuario no indicó el contenido, preguntárselo antes de llamar a esta tool: no inventarlo. No modifica archivos existentes: si la ruta ya está ocupada, devuelve FILE_ALREADY_EXISTS. Si no se conoce el repositorio exacto, llamar antes a list_repositories.",
       inputSchema: toInputSchema(CreateFileInput),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
