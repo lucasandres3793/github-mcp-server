@@ -54,3 +54,35 @@ export const CreateIssueInput = z.strictObject({
     .describe("Título del issue"),
   body: z.string().optional().describe("Detalle del issue; admite Markdown"),
 });
+
+const isSafePath = (path: string) => {
+  const parts = path.toLowerCase().split("/");
+  const forbidden = ["", ".", "..", ".git"];
+  return !path.includes("\\") && !parts.some((part) => forbidden.includes(part));
+};
+
+export const CreateFileInput = z.strictObject({
+  owner: CreateIssueInput.shape.owner,
+  repo: CreateIssueInput.shape.repo,
+  path: z
+    .string("path es requerido y tiene que ser texto")
+    .refine(isSafePath, 'path tiene que ser una ruta desde la raíz, sin barra inicial, sin ".." y fuera de .git')
+    .refine(
+      (path) => !path.toLowerCase().startsWith(".github/workflows/"),
+      "path no puede apuntar a .github/workflows: ahí un archivo puede ejecutar código",
+    )
+    .describe("Ruta del archivo desde la raíz, sin barra inicial. Ejemplo: docs/guia.md"),
+  content: z
+    .string("content es requerido y tiene que ser texto")
+    .describe("Contenido completo del archivo, en texto plano. No codificar en base64"),
+  message: z
+    .string("message es requerido y tiene que ser texto")
+    .trim()
+    .min(3, "message necesita al menos 3 caracteres")
+    .describe("Mensaje del commit. Ejemplo: docs: agrega guía de instalación"),
+  branch: z
+    .string()
+    .min(1, "branch no puede estar vacío")
+    .optional()
+    .describe("Rama de destino; tiene que existir. Si se omite, se usa la rama por defecto del repositorio"),
+});

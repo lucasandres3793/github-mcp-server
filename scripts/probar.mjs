@@ -1,5 +1,6 @@
 // Prueba las tres tools contra GitHub real, de a una y en orden.
-// Escribe: crea el repo privado "prueba-mcp" (si no existe) y un issue adentro.
+// Con el nombre de una tool prueba solo esa: npm run probar -- create_file
+// Escribe: crea el repo privado "prueba-mcp" (si no existe) y un issue y dos archivos adentro.
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
@@ -13,7 +14,12 @@ const pruebas = [
   ["Crear el mismo repo", "create_repository", { name: repo, private: true }, ["REPO_ALREADY_EXISTS"]],
   ["Crear un issue", "create_issue", { owner, repo, title: "Prueba desde MCP" }, ["OK"]],
   ["Issue en repo inexistente", "create_issue", { owner, repo: "no-existe-xyz-123", title: "Prueba" }, ["NOT_FOUND"]],
-];
+  ["Crear el primer archivo", "create_file", { owner, repo, path: "README.md", content: "# Prueba MCP\n", message: "docs: agrega README" }, ["OK", "FILE_ALREADY_EXISTS"]],
+  ["Crear otro con los 6 pasos", "create_file", { owner, repo, path: "docs/nota.md", content: "Creado con acentos: ñandú\n", message: "docs: agrega nota" }, ["OK", "FILE_ALREADY_EXISTS"]],
+  ["Crear el mismo archivo", "create_file", { owner, repo, path: "docs/nota.md", content: "otro", message: "docs: pisa la nota" }, ["FILE_ALREADY_EXISTS"]],
+  ["Ruta no permitida", "create_file", { owner, repo, path: "../afuera.md", content: "x", message: "docs: prueba" }, ["VALIDATION_ERROR"]],
+  ["Archivo en repo inexistente", "create_file", { owner, repo: "no-existe-xyz-123", path: "a.md", content: "x", message: "docs: prueba" }, ["NOT_FOUND"]],
+].filter(([, tool]) => !process.argv[2] || tool === process.argv[2]);
 
 const transport = new StdioClientTransport({
   command: "node",

@@ -1,107 +1,124 @@
 import { z } from "zod";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { CreateIssueInput, CreateRepositoryInput, ListRepositoriesInput } from "./schemas.js";
 import {
-  createIssue,
-  createRepository,
-  getAuthenticatedLogin,
-  getRepository,
-  listRepositories,
-} from "./github.js";
+  CreateFileInput,
+  CreateIssueInput,
+  CreateRepositoryInput,
+  ListRepositoriesInput,
+} from "./schemas.js";
+import type { GitHubClient } from "./github.js";
 import {
-  failure,
+  GitHubAPIError,
   statusOf,
-  success,
-  upstreamFailure,
-  validationFailure,
+  toFailure,
+  toToolError,
+  ValidationError,
   type ToolResult,
 } from "./errors.js";
 
+function parse<S extends z.ZodType>(schema: S, args: unknown): z.output<S> {
+  const parsed = schema.safeParse(args);
+  if (!parsed.success) throw ValidationError.fromZod(parsed.error);
+  return parsed.data;
+}
+
 const repoExists = (name: string) =>
-  failure(
+  new GitHubAPIError(
     "REPO_ALREADY_EXISTS",
     `Ya existe un repositorio "${name}" en la cuenta. Elegir otro nombre, o usar el existente.`,
   );
 
 // ---------- create_repository ----------
 
-async function handleCreateRepository(args: unknown): Promise<ToolResult> {
-  // 1. Validación
-  const parsed = CreateRepositoryInput.safeParse(args);
-  if (!parsed.success) return validationFailure(parsed.error);
-  const input = parsed.data;
+async function createRepository(github: GitHubClient, args: unknown) {
+  const input = parse(CreateRepositoryInput, args);
 
-  // 2. Preflight: ¿el nombre está libre?
-  try {
-    const owner = await getAuthenticatedLogin();
-    const existing = await getRepository(owner, input.name);
-    // Si el repo fue renombrado, GitHub redirige y devuelve otro nombre: ese no cuenta
-    const sameName =
-      existing.full_name.toLowerCase() === `${owner}/${input.name}`.toLowerCase();
-    if (sameName) return repoExists(input.name);
-  } catch (error) {
+  // Preflight: ¿el nombre está libre?
+  const owner = await github.getAuthenticatedLogin();
+  const existing = await github.getRepository(owner, input.name).catch((error) => {
     // Acá un 404 es la buena noticia: el nombre está libre
-    if (statusOf(error) !== 404) return upstreamFailure(error);
+    if (statusOf(error) === 404) return null;
+    throw error;
+  });
+  // Si el repo fue renombrado, GitHub redirige y devuelve otro nombre: ese no cuenta
+  if (existing?.full_name.toLowerCase() === `${owner}/${input.name}`.toLowerCase()) {
+    throw repoExists(input.name);
   }
 
-  // 3. Llamada, 4. DTO y 5. respuesta
   try {
-    return success(await createRepository(input));
+    return await github.createRepository(input);
   } catch (error) {
-    const result = upstreamFailure(error);
     // Pudo crearse entre el preflight y la llamada
-    if (/already exists/i.test(result.error.message)) return repoExists(input.name);
-    return result;
+    if (/already exists/i.test(toToolError(error).message)) throw repoExists(input.name);
+    throw error;
   }
 }
 
 // ---------- list_repositories ----------
 
-async function handleListRepositories(args: unknown): Promise<ToolResult> {
-  const parsed = ListRepositoriesInput.safeParse(args);
-  if (!parsed.success) return validationFailure(parsed.error);
-
-  // Sin preflight: es una sola lectura y no modifica nada
-  try {
-    return success(await listRepositories(parsed.data));
-  } catch (error) {
-    return upstreamFailure(error);
-  }
+// Sin preflight: es una sola lectura y no modifica nada
+async function listRepositories(github: GitHubClient, args: unknown) {
+  return github.listRepositories(parse(ListRepositoriesInput, args));
 }
 
 // ---------- create_issue ----------
 
-async function handleCreateIssue(args: unknown): Promise<ToolResult> {
-  // 1. Validación
-  const parsed = CreateIssueInput.safeParse(args);
-  if (!parsed.success) return validationFailure(parsed.error);
-  const input = parsed.data;
+async function createIssue(github: GitHubClient, args: unknown) {
+  const input = parse(CreateIssueInput, args);
 
-  try {
-    // 2. Preflight: ¿el repo existe y acepta issues? Un 404 corta acá
-    const repo = await getRepository(input.owner, input.repo);
-    if (repo.archived) {
-      return failure("FORBIDDEN", "El repositorio está archivado y no acepta issues nuevos.");
-    }
-    if (!repo.has_issues) {
-      return failure("ISSUES_DISABLED", "El repositorio tiene los issues deshabilitados.");
-    }
-
-    // 3. Llamada, 4. DTO y 5. respuesta
-    return success(await createIssue(input));
-  } catch (error) {
-    return upstreamFailure(error);
+  // Preflight: ¿el repo existe y acepta issues? Un 404 corta acá
+  const repo = await github.getRepository(input.owner, input.repo);
+  if (repo.archived) {
+    throw new GitHubAPIError("FORBIDDEN", "El repositorio está archivado y no acepta issues nuevos.");
   }
+  if (!repo.has_issues) {
+    throw new GitHubAPIError("ISSUES_DISABLED", "El repositorio tiene los issues deshabilitados.");
+  }
+
+  return github.createIssue(input);
+}
+
+// ---------- create_file ----------
+
+async function createFile(github: GitHubClient, args: unknown) {
+  const input = parse(CreateFileInput, args);
+  const { owner, repo, path } = input;
+
+  const repository = await github.getRepository(owner, repo);
+  if (repository.archived) {
+    throw new GitHubAPIError("FORBIDDEN", "El repositorio está archivado y no acepta cambios.");
+  }
+
+  const branch = input.branch ?? repository.default_branch;
+  const base_commit_sha = await github.getBranchHead(owner, repo, branch);
+
+  if (base_commit_sha === null) {
+    if (branch !== repository.default_branch) {
+      throw new GitHubAPIError("NOT_FOUND", `La rama "${branch}" no existe: el repositorio está vacío.`);
+    }
+    return github.createFirstFile({ ...input, branch });
+  }
+
+  // Se revisa sobre el mismo commit del que parte el cambio
+  if (await github.isPathTaken(owner, repo, path, base_commit_sha)) {
+    throw new GitHubAPIError(
+      "FILE_ALREADY_EXISTS",
+      `La ruta "${path}" ya está ocupada en ${repo}. No se modificó nada. Consultar al usuario antes de usar otra ruta.`,
+    );
+  }
+
+  return github.createCommitWithFile({ ...input, branch, base_commit_sha });
 }
 
 // ---------- Catálogo ----------
 
+type Handler = (github: GitHubClient, args: unknown) => Promise<unknown>;
+type ToolEntry = { definition: Tool; handler: (args: unknown) => Promise<ToolResult> };
+
 const toInputSchema = (schema: z.ZodType) =>
   z.toJSONSchema(schema, { io: "input" }) as Tool["inputSchema"];
 
-type ToolEntry = { definition: Tool; handler: (args: unknown) => Promise<ToolResult> };
-
-export const tools: ToolEntry[] = [
+const catalog: { definition: Tool; run: Handler }[] = [
   {
     definition: {
       name: "create_repository",
@@ -110,7 +127,7 @@ export const tools: ToolEntry[] = [
       inputSchema: toInputSchema(CreateRepositoryInput),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
-    handler: handleCreateRepository,
+    run: createRepository,
   },
   {
     definition: {
@@ -120,7 +137,7 @@ export const tools: ToolEntry[] = [
       inputSchema: toInputSchema(ListRepositoriesInput),
       annotations: { readOnlyHint: true },
     },
-    handler: handleListRepositories,
+    run: listRepositories,
   },
   {
     definition: {
@@ -130,6 +147,43 @@ export const tools: ToolEntry[] = [
       inputSchema: toInputSchema(CreateIssueInput),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
-    handler: handleCreateIssue,
+    run: createIssue,
+  },
+  {
+    definition: {
+      name: "create_file",
+      description:
+        "Crea un archivo de texto nuevo en un repositorio de GitHub y lo guarda en un commit. Usar cuando el usuario pide agregar un archivo. No modifica archivos existentes: si la ruta ya está ocupada, devuelve FILE_ALREADY_EXISTS. Si no se conoce el repositorio exacto, llamar antes a list_repositories.",
+      inputSchema: toInputSchema(CreateFileInput),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    },
+    run: createFile,
   },
 ];
+
+// El cliente llega desde afuera: en producción es GitHub, en los tests uno falso
+export function createTools(github: GitHubClient): ToolEntry[] {
+  return catalog.map(({ definition, run }) => ({
+    definition,
+    handler: async (args) => {
+      logRequest(definition.name, args);
+      try {
+        return { ok: true, data: await run(github, args) };
+      } catch (error) {
+        const repo = (args as { repo?: unknown } | null)?.repo;
+        const toolError = toToolError(error, typeof repo === "string" ? repo : undefined);
+        // Un error interno es un bug nuestro: el detalle va al log, no al agente
+        if (toolError.code === "INTERNAL_ERROR") console.error("[mcp]", error);
+        return toFailure(toolError);
+      }
+    },
+  }));
+}
+
+// stderr, nunca stdout. Los textos largos se recortan para no volcar archivos enteros en el log
+function logRequest(tool: string, args: unknown): void {
+  const short = JSON.stringify(args, (_key, value) =>
+    typeof value === "string" && value.length > 80 ? `${value.slice(0, 80)}... (${value.length} caracteres)` : value,
+  );
+  console.error(`[mcp] Request recibida: ${tool} ${short}`);
+}
